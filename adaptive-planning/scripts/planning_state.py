@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import tempfile
 from datetime import date, datetime, time, timedelta, timezone
+from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo
 
 SCHEMA = Path(__file__).resolve().parents[1] / 'state.schema.json'
@@ -178,11 +179,12 @@ def check(state, as_of=None):
         if task['deadline'] is not None:
             try: stamp(task['deadline'], zone)
             except ValueError as e: errors.append(task['id'] + ': deadline ' + str(e))
-    def visit(tid, stack):
-        if tid in stack: errors.append('dependency cycle: ' + tid); return
-        if tid not in tasks: return
-        for dep in tasks[tid]['dependencies']: visit(dep, stack | {tid})
-    for tid in tasks: visit(tid, set())
+    dependencies = {tid: [dep for dep in task['dependencies'] if dep in tasks]
+                    for tid, task in tasks.items()}
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        errors.append('dependency cycle: ' + ' -> '.join(exc.args[1]))
     for oid, occurrence in occurrences.items():
         task = tasks.get(occurrence['task_id']); r = task and task['recurrence']
         if not r: errors.append(oid + ': occurrence requires recurring task'); continue
@@ -270,25 +272,27 @@ def check(state, as_of=None):
         dependency_readiness[tid] = readiness
     # A valid allocation of an intermediate task does not resolve uncertainty
     # or a known blocker earlier in its prerequisite chain.
-    direct_readiness = dict(dependency_readiness)
+    incomplete = {tid: [dep for dep in prerequisites if tasks[dep]['recurrence']
+                        or tasks[dep]['remaining_minutes'] != 0]
+                  for tid, prerequisites in dependencies.items()}
+    sorter = TopologicalSorter(incomplete)
+    try:
+        sorter.prepare()
+    except CycleError:
+        pass  # A cycle is already an explicit validation error.
     propagated = {}
-    def readiness_for(tid, visiting):
-        if tid in propagated: return propagated[tid]
-        if tid in visiting: return 'blocked'  # Cycle is already an explicit error.
-        readiness = direct_readiness.get(tid, 'ready')
-        for dep in tasks[tid]['dependencies']:
-            prerequisite = tasks.get(dep)
-            if prerequisite is None: continue  # Unknown references already fail validation.
-            if not prerequisite['recurrence'] and prerequisite['remaining_minutes'] == 0:
-                continue  # Completed prerequisites need no further allocation.
-            upstream = readiness_for(dep, visiting | {tid})
-            if upstream == 'blocked': readiness = 'blocked'
-            elif upstream == 'unknown' and readiness == 'ready': readiness = 'unknown'
-        propagated[tid] = readiness
-        return readiness
-    for tid in dependency_readiness:
-        readiness = readiness_for(tid, set())
-        if readiness != direct_readiness[tid]:
+    while sorter.is_active():
+        batch = sorter.get_ready()
+        for tid in batch:
+            upstream = {propagated[dep] for dep in incomplete[tid]}
+            upstream.add(dependency_readiness.get(tid, 'ready'))
+            propagated[tid] = ('blocked' if 'blocked' in upstream
+                               else 'unknown' if 'unknown' in upstream else 'ready')
+        sorter.done(*batch)
+    for tid, direct in dependency_readiness.items():
+        # The sorter can still resolve independent tasks before an invalid cycle.
+        readiness = propagated.get(tid, 'blocked')
+        if readiness != direct:
             if readiness == 'blocked': errors.append(tid + ': prerequisite chain blocked')
             elif readiness == 'unknown': warnings.append(tid + ': prerequisite chain readiness unverified')
         dependency_readiness[tid] = readiness

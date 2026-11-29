@@ -47,6 +47,21 @@ class StateTests(unittest.TestCase):
         self.s['tasks']=[self.task('research'),self.task('draft')];self.s['tasks'][1]['dependencies']=['research']
         self.s['dated_plan']['blocks']=[self.block(task='draft'),self.block('b2','research','2026-11-02T10:00:00-07:00','2026-11-02T11:00:00-07:00')]
         self.assertTrue(any('dependency' in x for x in self.check(2)['errors']))
+    def test_deep_dependency_chain_and_shared_prerequisites(self):
+        tasks = [self.task('task-' + str(index), 0) for index in range(1200)]
+        for index, task in enumerate(tasks):
+            task['dependencies'] = [dep['id'] for dep in tasks[index + 1:index + 3]]
+        self.s['tasks'] = tasks
+        self.assertTrue(self.check()['valid'])
+        tasks[-1]['dependencies'] = [tasks[0]['id']]
+        self.assertTrue(any('dependency cycle' in error for error in self.check(2)['errors']))
+    def test_deep_dependency_readiness_propagates_without_recursion(self):
+        tasks = [self.task('task-' + str(index), None) for index in range(1200)]
+        for index, task in enumerate(tasks):
+            task['dependencies'] = [dep['id'] for dep in tasks[index + 1:index + 2]]
+        self.s['tasks'] = tasks
+        self.s['dated_plan']['blocks'] = [self.block(task=tasks[0]['id'])]
+        self.assertEqual(self.check()['dependency_readiness'][tasks[0]['id']], 'unknown')
     def test_overload_unallocated_not_fabricated(self):
         self.s['tasks']=[self.task(remaining=480)];self.s['dated_plan']['blocks']=[self.block(end='2026-11-02T13:00:00-07:00')]
         out=self.check();self.assertEqual(out['totals']['paper']['unallocated_minutes'],240);self.assertTrue(out['warnings'])
